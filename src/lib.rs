@@ -181,25 +181,75 @@ pub struct OrderConflict {
     pub manual_order: Vec<String>,
     pub priority_order: Vec<String>,
     pub preference: Option<TiePreference>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sequences: Vec<Vec<String>>,
+}
+
+type TieGroup<'a> = (&'a str, u8);
+
+fn tie_group(issue: &Issue) -> TieGroup<'_> {
+    (issue.info.project_id().unwrap(), issue.priority)
+}
+
+fn resolve_sequences<'a>(
+    issues: &[&'a Issue],
+    urgency: &[u8],
+    sequences: &[Vec<String>],
+) -> Result<BTreeMap<TieGroup<'a>, Vec<Vec<usize>>>> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    if sequences.is_empty() {
+        return Ok(groups);
+    }
+    let by_identifier: BTreeMap<_, _> = issues
+        .iter()
+        .enumerate()
+        .map(|(i, issue)| (issue.info.identifier.to_ascii_uppercase(), i))
+        .collect();
+    for sequence in sequences {
+        let members = sequence
+            .iter()
+            .map(|id| {
+                by_identifier.get(id).copied().with_context(|| {
+                    format!("sequence issue {id} is not open in an active workspace project")
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let first = members[0];
+        let group = tie_group(issues[first]);
+        ensure!(
+            members.iter().all(|&i| tie_group(issues[i]) == group),
+            "--sequence issues must have the same project and same original priority: {}",
+            sequence.join(",")
+        );
+        // A split would make the same choice invalid when applied again.
+        ensure!(
+            members.iter().all(|&i| urgency[i] == urgency[first]),
+            "--sequence issues would have different effective priorities: {}",
+            sequence.join(",")
+        );
+        groups.entry(group).or_default().push(members);
+    }
+    Ok(groups)
 }
 
 fn execution_order(
     issues: &[&Issue],
     urgency: &[u8],
     preferences: &BTreeMap<String, TiePreference>,
+    sequences: &BTreeMap<TieGroup<'_>, Vec<Vec<usize>>>,
 ) -> (Vec<usize>, Vec<OrderConflict>) {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for (slot, issue) in issues.iter().enumerate() {
-        groups
-            .entry((issue.info.project_id().unwrap().to_owned(), issue.priority))
-            .or_default()
-            .push(slot);
+        groups.entry(tie_group(issue)).or_default().push(slot);
     }
 
     let mut conflicts = Vec::new();
     let mut ready_slots = vec![0; issues.len()];
     for ((project_id, priority), mut slots) in groups {
-        let preference = preferences.get(&project_id).copied();
+        let preference = preferences.get(project_id).copied();
+        let sequences = sequences
+            .get(&(project_id, priority))
+            .map_or(&[][..], Vec::as_slice);
         let mut manual = slots.clone();
         // Use the other rank to break exact ties before comparing the two sequences.
         manual.sort_by(|&a, &b| {
@@ -222,17 +272,28 @@ fn execution_order(
                     .collect()
             };
             conflicts.push(OrderConflict {
-                project_id,
+                project_id: project_id.to_owned(),
                 priority,
                 manual_order: identifiers(&manual),
                 priority_order: identifiers(&prioritized),
                 preference,
+                sequences: sequences
+                    .iter()
+                    .map(|sequence| identifiers(sequence))
+                    .collect(),
             });
         }
         let mut selected = match preference {
             Some(TiePreference::Priority) => prioritized,
             _ => manual,
         };
+        for sequence in sequences {
+            let members: BTreeSet<_> = sequence.iter().copied().collect();
+            let slots = selected.iter_mut().filter(|slot| members.contains(slot));
+            for (slot, &issue) in slots.zip(sequence) {
+                *slot = issue;
+            }
+        }
         // Reassign existing slots only among peers with the same inherited urgency.
         // Stable sorting retains the selected sequence within each urgency level.
         slots.sort_by_key(|&i| urgency[i]);
@@ -252,6 +313,7 @@ impl Snapshot {
             std::slice::from_ref(&snapshot),
             &locks,
             &BTreeMap::new(),
+            &[],
             false,
         )?;
         if let Some(conflict) = proposal.conflicts.first() {
@@ -315,6 +377,7 @@ fn propose(
     snapshots: &[Snapshot],
     locks: &BTreeSet<String>,
     preferences: &BTreeMap<String, TiePreference>,
+    sequences: &[Vec<String>],
     workspace: bool,
 ) -> Result<Proposal> {
     let projects: BTreeMap<_, _> = snapshots
@@ -455,9 +518,26 @@ fn propose(
             urgency[i] = urgency[i].min(urgency[j]);
         }
     }
-    let (ready_slots, conflicts) = execution_order(&issues, &urgency, preferences);
+    let sequences = resolve_sequences(&issues, &urgency, sequences)?;
+    let (ready_slots, conflicts) = execution_order(&issues, &urgency, preferences, &sequences);
+    let ordered = topo(&incoming, &outgoing, &urgency, &ready_slots)?;
+    if !sequences.is_empty() {
+        let mut positions = vec![0; issues.len()];
+        for (position, &i) in ordered.iter().enumerate() {
+            positions[i] = position;
+        }
+        for sequence in sequences.values().flatten() {
+            ensure!(
+                sequence
+                    .windows(2)
+                    .all(|pair| positions[pair[0]] < positions[pair[1]]),
+                "--sequence conflicts with dependency order for {}",
+                issues[sequence[0]].info.identifier
+            );
+        }
+    }
     let mut orders = BTreeMap::<_, Vec<_>>::new();
-    for i in topo(&incoming, &outgoing, &urgency, &ready_slots)? {
+    for i in ordered {
         orders
             .entry(component(&mut components, issue_projects[i]))
             .or_default()
@@ -465,7 +545,6 @@ fn propose(
     }
     let mut order = Vec::with_capacity(issues.len());
     let mut changes = Vec::new();
-    let mut positions = vec![0; issues.len()];
     for component_order in orders.values() {
         let sort = rank::ranks(
             &component_order
@@ -482,23 +561,9 @@ fn propose(
                     .collect::<Vec<_>>(),
             )
         };
-        let mut priority_sort: Vec<_> = component_order
+        let priority_sort = component_order
             .chunk_by(|&a, &b| urgency[a] == urgency[b])
-            .flat_map(priority_ranks)
-            .collect();
-        for (position, &i) in component_order.iter().enumerate() {
-            positions[i] = position;
-        }
-        // Keep priority groups' existing ranks unless a cross-project edge needs
-        // a common rank sequence even across different urgency levels.
-        if component_order.iter().any(|&i| {
-            outgoing[i].iter().any(|&j| {
-                issue_projects[i] != issue_projects[j]
-                    && priority_sort[positions[i]] >= priority_sort[positions[j]]
-            })
-        }) {
-            priority_sort = priority_ranks(component_order);
-        }
+            .flat_map(priority_ranks);
         for ((&i, sort), priority_sort) in component_order.iter().zip(sort).zip(priority_sort) {
             let issue = issues[i];
             let priority = if urgency[i] == 5 { 0 } else { urgency[i] };

@@ -103,7 +103,17 @@ impl<'a, T: Transport> Linear<'a, T> {
         locks: &[String],
         preferences: &BTreeMap<String, TiePreference>,
     ) -> Result<WorkspacePlan> {
-        self.workspace_snapshot()?.plan(locks, preferences)
+        self.workspace_plan_with_sequences(locks, preferences, &[])
+    }
+
+    pub fn workspace_plan_with_sequences(
+        &mut self,
+        locks: &[String],
+        preferences: &BTreeMap<String, TiePreference>,
+        sequences: &[String],
+    ) -> Result<WorkspacePlan> {
+        self.workspace_snapshot()?
+            .plan(locks, preferences, sequences)
     }
 
     fn workspace_snapshot(&mut self) -> Result<WorkspaceSnapshot> {
@@ -173,11 +183,21 @@ impl<'a, T: Transport> Linear<'a, T> {
         locks: &[String],
         preferences: &BTreeMap<String, TiePreference>,
     ) -> Result<WorkspaceApplied> {
+        self.workspace_apply_with_sequences(digest, locks, preferences, &[])
+    }
+
+    pub fn workspace_apply_with_sequences(
+        &mut self,
+        digest: &str,
+        locks: &[String],
+        preferences: &BTreeMap<String, TiePreference>,
+        sequences: &[String],
+    ) -> Result<WorkspaceApplied> {
         let mut expected = self.workspace_snapshot()?;
-        let mut plan = expected.plan(locks, preferences)?;
+        let mut plan = expected.plan(locks, preferences, sequences)?;
         ensure!(
             plan.applicable,
-            "unresolved execution order conflicts; preview the workspace with explicit preferences"
+            "unresolved execution order conflicts; preview the workspace with --sequence or a project preference"
         );
         ensure_digest(&plan.digest, digest)?;
 
@@ -195,7 +215,7 @@ impl<'a, T: Transport> Linear<'a, T> {
                     verify_snapshot(expected, observed)
                         .with_context(|| format!("project {}", expected.project.id))?;
                 }
-                let verified = observed.plan(locks, preferences)?;
+                let verified = observed.plan(locks, preferences, sequences)?;
                 ensure!(
                     verified.applicable && verified.changes.is_empty(),
                     "the resulting order still requires changes or has conflicts"

@@ -42,6 +42,7 @@ pub struct WorkspacePlan {
     pub projects: Vec<WorkspaceProject>,
     pub locks: BTreeSet<String>,
     pub preferences: BTreeMap<String, TiePreference>,
+    pub sequences: Vec<Vec<String>>,
     pub order: Vec<WorkspaceIssue>,
     pub cross_project_edges: Vec<CrossProjectEdge>,
     pub changes: Vec<Change>,
@@ -60,6 +61,7 @@ impl WorkspaceSnapshot {
         &self,
         locks: &[String],
         preferences: &BTreeMap<String, TiePreference>,
+        sequences: &[String],
     ) -> Result<WorkspacePlan> {
         for id in preferences.keys() {
             ensure!(
@@ -71,21 +73,23 @@ impl WorkspaceSnapshot {
         }
         let snapshots: Vec<_> = self.snapshots.iter().map(Snapshot::canonical).collect();
         let locks = normalized_locks(locks);
-        let mut proposal = propose(&snapshots, &locks, preferences, true)?;
+        let sequences = normalized_sequences(sequences)?;
+        let mut proposal = propose(&snapshots, &locks, preferences, &sequences, true)?;
         let applicable = proposal
             .conflicts
             .iter()
-            .all(|conflict| conflict.preference.is_some());
+            .all(|conflict| conflict.preference.is_some() || !conflict.sequences.is_empty());
         if !applicable {
             proposal.changes.clear();
         }
         let digest = digest(&(
-            "linepriority/workspace/v1",
+            "linepriority/workspace/v2",
             &self.organization_id,
             &self.projects,
             &snapshots,
             &locks,
             preferences,
+            &sequences,
             &proposal.order,
             &proposal.cross_project_edges,
             &proposal.changes,
@@ -98,6 +102,7 @@ impl WorkspaceSnapshot {
             projects: self.projects.clone(),
             locks,
             preferences: preferences.clone(),
+            sequences,
             order: proposal.order,
             cross_project_edges: proposal.cross_project_edges,
             changes: proposal.changes,
@@ -105,4 +110,36 @@ impl WorkspaceSnapshot {
             applicable,
         })
     }
+}
+
+fn normalized_sequences(sequences: &[String]) -> Result<Vec<Vec<String>>> {
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::new();
+    for sequence in sequences {
+        let mut identifiers = Vec::new();
+        for value in sequence.split(',') {
+            let id = value.trim().to_ascii_uppercase();
+            ensure!(
+                id.rsplit_once('-').is_some_and(|(team, number)| {
+                    !team.is_empty()
+                        && team.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                        && !number.is_empty()
+                        && number.bytes().all(|byte| byte.is_ascii_digit())
+                }),
+                "invalid issue identifier in --sequence: {value:?}"
+            );
+            ensure!(
+                seen.insert(id.clone()),
+                "{id} appears multiple times in --sequence choices"
+            );
+            identifiers.push(id);
+        }
+        ensure!(
+            identifiers.len() >= 2,
+            "--sequence requires at least two issue identifiers"
+        );
+        normalized.push(identifiers);
+    }
+    normalized.sort_unstable();
+    Ok(normalized)
 }

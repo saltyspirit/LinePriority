@@ -197,7 +197,7 @@ fn workspace_pair(fixture: &mut Fixture, a: &Issue, b: &Issue) {
 }
 
 #[test]
-fn workspace_places_an_already_urgent_blocker_ahead_in_both_rank_fields() {
+fn workspace_places_an_already_urgent_blocker_ahead_in_manual_rank() {
     let a = assigned("a", "one", 1, 20.0);
     let b = assigned("b", "two", 4, 10.0);
     let mut fixture = Fixture::default();
@@ -221,7 +221,27 @@ fn workspace_places_an_already_urgent_blocker_ahead_in_both_rank_fields() {
     };
     let (a_manual, a_priority) = ranks(&a);
     let (b_manual, b_priority) = ranks(&b);
-    assert!(a_manual < b_manual && a_priority < b_priority);
+    assert!(a_manual < b_manual);
+    assert_eq!((a_priority, b_priority), (20.0, 10.0));
+    assert!(fixture.0.is_empty());
+}
+
+#[test]
+fn workspace_keeps_cross_project_priority_ranks_in_their_own_buckets() {
+    let mut a = assigned("a", "one", 2, 1.0);
+    a.priority_sort_order = 100.0;
+    let mut b = assigned("b", "two", 3, 2.0);
+    b.priority_sort_order = 50.0;
+    let mut fixture = Fixture::default();
+    workspace_pair(&mut fixture, &a, &b);
+
+    let plan = Linear::new(&mut fixture)
+        .workspace_plan(&[], &BTreeMap::new())
+        .unwrap();
+
+    assert!(plan.applicable);
+    assert_eq!(plan.order[0].issue.id, "a");
+    assert!(plan.changes.is_empty(), "{:?}", plan.changes);
     assert!(fixture.0.is_empty());
 }
 
@@ -569,6 +589,188 @@ fn workspace_requires_a_preference_for_the_five_issue_order_conflict() {
         .workspace_apply(&priority.digest, &[], &preferences)
         .unwrap_err();
     assert!(error.to_string().contains("stale plan"));
+    assert!(fixture.0.is_empty());
+}
+
+#[test]
+fn workspace_sequence_resolves_a_third_order_and_verifies_exact_ranks() {
+    let mut original = [
+        assigned("a", "one", 3, 10.0),
+        assigned("b", "one", 3, 20.0),
+        assigned("c", "one", 3, 30.0),
+    ];
+    original[1].priority_sort_order = 30.0;
+    original[2].priority_sort_order = 20.0;
+    let mut unrelated = [assigned("y", "two", 3, 5.0), assigned("z", "two", 3, 6.0)];
+    for (number, issue) in (1..).zip(original.iter_mut().chain(&mut unrelated)) {
+        issue.info.identifier = format!("ENG-{number}");
+    }
+    let projects = [("one", original.as_slice()), ("two", unrelated.as_slice())];
+    let preferences = BTreeMap::new();
+    let sequences = ["ENG-4,ENG-5".into(), " eng-2 , ENG-1 ".into()];
+    let mut fixture = Fixture::default();
+    workspace_fixture(&mut fixture, &projects, &[]);
+    let preview = Linear::new(&mut fixture)
+        .workspace_plan_with_sequences(&[], &preferences, &sequences)
+        .unwrap();
+    assert!(preview.applicable);
+    assert_eq!(preview.sequences, [["ENG-2", "ENG-1"], ["ENG-4", "ENG-5"]]);
+    assert_eq!(preview.conflicts[0].sequences, [["ENG-2", "ENG-1"]]);
+    assert_eq!(
+        preview.conflicts[0].manual_order,
+        ["ENG-1", "ENG-2", "ENG-3"]
+    );
+    assert_eq!(
+        preview.conflicts[0].priority_order,
+        ["ENG-1", "ENG-3", "ENG-2"]
+    );
+    assert_eq!(
+        preview
+            .order
+            .iter()
+            .map(|item| item.issue.id.as_str())
+            .collect::<Vec<_>>(),
+        ["b", "a", "c", "y", "z"]
+    );
+    assert_eq!(preview.changes.len(), 1);
+    assert_eq!(preview.changes[0].id, "b");
+
+    workspace_fixture(&mut fixture, &projects, &[]);
+    let stale = Linear::new(&mut fixture)
+        .workspace_apply_with_sequences(&preview.digest, &[], &preferences, &["ENG-1,ENG-2".into()])
+        .unwrap_err();
+    assert!(stale.to_string().contains("stale plan"));
+
+    let mut updated = original.clone();
+    let change = &preview.changes[0];
+    updated[1].sort_order = change.sort_order.unwrap();
+    updated[1].priority_sort_order = change.priority_sort_order.unwrap();
+    updated[1].info.updated_at = "after update".into();
+    let mut wrong = updated.clone();
+    wrong[1].sort_order -= 1.0;
+    for observed in [&wrong, &updated] {
+        workspace_fixture(&mut fixture, &projects, &[]);
+        fixture.guard(&original[1], None);
+        fixture.add(
+            "UpdateIssue",
+            json!({"id": "b", "input": {"sortOrder": change.sort_order,
+                "prioritySortOrder": change.priority_sort_order}}),
+            json!({"issueUpdate": {"success": true, "issue": updated[1]}}),
+        );
+        workspace_fixture(&mut fixture, &[("one", observed), ("two", &unrelated)], &[]);
+    }
+    workspace_fixture(&mut fixture, &[("one", &updated), ("two", &unrelated)], &[]);
+    let mut client = Linear::new(&mut fixture);
+    let sequences = ["ENG-2,ENG-1".into(), "ENG-4,ENG-5".into()];
+    let error = client
+        .workspace_apply_with_sequences(&preview.digest, &[], &preferences, &sequences)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("unexpected fields for ENG-2"));
+    let applied = client
+        .workspace_apply_with_sequences(&preview.digest, &[], &preferences, &sequences)
+        .unwrap();
+    assert_eq!(applied.updated_issues, 1);
+    let repeated = client
+        .workspace_apply_with_sequences(&applied.digest, &[], &preferences, &sequences)
+        .unwrap();
+    assert_eq!(repeated.updated_issues, 0);
+    assert!(fixture.0.is_empty());
+}
+
+#[test]
+fn workspace_rejects_invalid_and_overlapping_sequences() {
+    let one = [
+        issue("a", "ENG-1", 3, 1.0),
+        issue("b", "ENG-2", 3, 2.0),
+        issue("c", "ENG-3", 2, 3.0),
+    ]
+    .map(|mut issue| {
+        issue.info.project.as_mut().unwrap().id = "one".into();
+        issue
+    });
+    let mut other = assigned("d", "two", 3, 4.0);
+    other.info.identifier = "ENG-4".into();
+    let mut fixture = Fixture::default();
+    for (args, reason) in [
+        (&["ENG-1,"][..], "invalid issue identifier"),
+        (&["ENG-1"], "at least two"),
+        (&["ENG-1,eng-1"], "multiple times"),
+        (&["ENG-1,ENG-99"], "not open"),
+        (&["ENG-1,ENG-3"], "same original priority"),
+        (&["ENG-1,ENG-4"], "same project"),
+        (&["ENG-1,ENG-2", "ENG-2,ENG-1"], "multiple times"),
+    ] {
+        workspace_fixture(
+            &mut fixture,
+            &[("one", &one), ("two", std::slice::from_ref(&other))],
+            &[],
+        );
+        let error = Linear::new(&mut fixture)
+            .workspace_plan_with_sequences(
+                &[],
+                &BTreeMap::new(),
+                &args.iter().map(|&s| s.into()).collect::<Vec<_>>(),
+            )
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(reason), "{error:#}");
+        assert!(fixture.0.is_empty());
+    }
+}
+
+#[test]
+fn workspace_sequences_accept_joint_promotions_and_reject_split_buckets() {
+    let mut a = assigned("a", "one", 3, 1.0);
+    a.info.identifier = "ENG-1".into();
+    let mut b = assigned("b", "one", 3, 2.0);
+    b.info.identifier = "ENG-2".into();
+    let c = assigned("c", "two", 2, 3.0);
+    let one = [a.clone(), b.clone(), assigned("d", "one", 3, 4.0)];
+    let projects = [("one", &one[..]), ("two", std::slice::from_ref(&c))];
+    let preferences = BTreeMap::new();
+    let sequences = ["ENG-1,ENG-2".into()];
+    let mut fixture = Fixture::default();
+    workspace_fixture(&mut fixture, &projects, &[("ac", &a, &c)]);
+    let error = Linear::new(&mut fixture)
+        .workspace_plan_with_sequences(&[], &preferences, &sequences)
+        .unwrap_err();
+    assert!(error.to_string().contains("different effective priorities"));
+    workspace_fixture(&mut fixture, &projects, &[("ba", &b, &a)]);
+    let error = Linear::new(&mut fixture)
+        .workspace_plan_with_sequences(&[], &preferences, &sequences)
+        .unwrap_err();
+    assert!(error.to_string().contains("dependency order"));
+
+    let edges = [("ac", &a, &c), ("bc", &b, &c)];
+    workspace_fixture(&mut fixture, &projects, &edges);
+    let preview = Linear::new(&mut fixture)
+        .workspace_plan_with_sequences(&[], &preferences, &sequences)
+        .unwrap();
+    workspace_fixture(&mut fixture, &projects, &edges);
+    let mut promoted = one.clone();
+    for (before, after) in one[..2].iter().zip(&mut promoted[..2]) {
+        after.priority = 2;
+        after.info.updated_at = "after update".into();
+        fixture.guard(before, None);
+        fixture.add(
+            "UpdateIssue",
+            json!({"id": before.info.id, "input": {"priority": 2}}),
+            json!({"issueUpdate": {"success": true, "issue": after}}),
+        );
+    }
+    let projects = [("one", &promoted[..]), ("two", std::slice::from_ref(&c))];
+    let edges = [("ac", &promoted[0], &c), ("bc", &promoted[1], &c)];
+    workspace_fixture(&mut fixture, &projects, &edges);
+    workspace_fixture(&mut fixture, &projects, &edges);
+    let mut client = Linear::new(&mut fixture);
+    let applied = client
+        .workspace_apply_with_sequences(&preview.digest, &[], &preferences, &sequences)
+        .unwrap();
+    assert_eq!(applied.updated_issues, 2);
+    let repeat = client
+        .workspace_plan_with_sequences(&[], &preferences, &sequences)
+        .unwrap();
+    assert_eq!(repeat.digest, applied.digest);
+    assert!(repeat.changes.is_empty());
     assert!(fixture.0.is_empty());
 }
 

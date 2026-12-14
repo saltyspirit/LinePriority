@@ -8,8 +8,8 @@ use linepriority::{Http, Linear, TiePreference};
 const USAGE: &str = "Usage:
   linepriority plan PROJECT_UUID [--lock IDENTIFIER]...
   linepriority apply PROJECT_UUID DIGEST [--lock IDENTIFIER]...
-  linepriority workspace [--lock IDENTIFIER]... [--prefer-priority PROJECT_UUID]... [--prefer-manual PROJECT_UUID]...
-  linepriority workspace apply DIGEST [--lock IDENTIFIER]... [--prefer-priority PROJECT_UUID]... [--prefer-manual PROJECT_UUID]...";
+  linepriority workspace [--lock IDENTIFIER]... [--prefer-priority PROJECT_UUID]... [--prefer-manual PROJECT_UUID]... [--sequence IDENTIFIER,IDENTIFIER,...]...
+  linepriority workspace apply DIGEST [--lock IDENTIFIER]... [--prefer-priority PROJECT_UUID]... [--prefer-manual PROJECT_UUID]... [--sequence IDENTIFIER,IDENTIFIER,...]...";
 
 fn main() -> ExitCode {
     if let Err(error) = run() {
@@ -37,6 +37,7 @@ fn run() -> Result<()> {
     let mut positional = Vec::new();
     let mut locks = Vec::new();
     let mut preferences = BTreeMap::new();
+    let mut sequences = Vec::new();
     while let Some(arg) = args.next().transpose()? {
         match arg.as_str() {
             "--lock" => {
@@ -66,6 +67,17 @@ fn run() -> Result<()> {
                     previous.is_none_or(|previous| previous == preference),
                     "conflicting order preferences for project {project}"
                 );
+            }
+            "--sequence" if command == "workspace" => {
+                let value = args
+                    .next()
+                    .transpose()?
+                    .context("--sequence requires a comma-separated issue list")?;
+                ensure!(
+                    !value.is_empty() && !value.starts_with('-'),
+                    "--sequence requires a comma-separated issue list"
+                );
+                sequences.push(value);
             }
             _ if arg.starts_with('-') => bail!("unknown option {arg}\n{USAGE}"),
             _ => positional.push(arg),
@@ -109,13 +121,18 @@ fn run() -> Result<()> {
         (None, Some(digest)) => {
             serde_json::to_writer_pretty(
                 &mut stdout,
-                &linear.workspace_apply(&digest, &locks, &preferences)?,
+                &linear.workspace_apply_with_sequences(
+                    &digest,
+                    &locks,
+                    &preferences,
+                    &sequences,
+                )?,
             )?;
         }
         (None, None) => {
             serde_json::to_writer_pretty(
                 &mut stdout,
-                &linear.workspace_plan(&locks, &preferences)?,
+                &linear.workspace_plan_with_sequences(&locks, &preferences, &sequences)?,
             )?;
         }
     }

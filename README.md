@@ -45,6 +45,15 @@ linepriority workspace
 
 Use `--prefer-manual` instead if the manual view is correct. Give each option the UUID of the project it applies to. Repeat all choices and priority locks when you apply the plan. A preference breaks ties between ready issues. It cannot put a dependent ahead of its blocker.
 
+If neither view matches an agreed sequence, list the issue identifiers in the intended order. Use open issues from one project and one priority. Repeat `--sequence` for separate lists. An issue can appear only once. The CLI does not infer a dependency from a number in an issue title.
+
+```sh
+linepriority workspace --sequence ENG-3,ENG-1,ENG-2
+linepriority workspace apply "$DIGEST" --sequence ENG-3,ENG-1,ENG-2
+```
+
+Check `applicable` before `changes`. If `applicable` is false, the CLI withholds all changes. Inspect `conflicts` and review the complete order before applying a resolution. The digest covers the workspace, its projects, your choices and the proposed changes. Single-project commands never expand their own scope.
+
 ## Apply a reviewed plan
 
 Only apply changes within the scope you have permission to edit. Use the digest from the preview, with the same project and locks.
