@@ -1,0 +1,6 @@
+/target/
+.env*
+*.log
+*.local
+/plan*.json
+/snapshot*.json
