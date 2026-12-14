@@ -593,6 +593,88 @@ fn workspace_requires_a_preference_for_the_five_issue_order_conflict() {
 }
 
 #[test]
+fn workspace_partial_sequences_require_a_preference_for_the_conflicting_project() {
+    let mut issues = [
+        issue("a", "ENG-1", 3, 10.0),
+        issue("b", "ENG-2", 3, 20.0),
+        issue("c", "ENG-3", 3, 30.0),
+        issue("d", "ENG-4", 3, 40.0),
+    ];
+    issues[2].priority_sort_order = 40.0;
+    issues[3].priority_sort_order = 30.0;
+    let projects = [("project", issues.as_slice()), ("other", &[])];
+    let mut fixture = Fixture::default();
+    let partial = [String::from("ENG-1,ENG-2")];
+    let split = [String::from("ENG-1,ENG-2"), String::from("ENG-4,ENG-3")];
+    for (sequences, preferences) in [
+        (&partial[..], BTreeMap::new()),
+        (&split[..], BTreeMap::new()),
+        (
+            &partial[..],
+            BTreeMap::from([("other".into(), TiePreference::Priority)]),
+        ),
+    ] {
+        workspace_fixture(&mut fixture, &projects, &[]);
+        let preview = Linear::new(&mut fixture)
+            .workspace_plan_with_sequences(&[], &preferences, sequences)
+            .unwrap();
+        assert_eq!(preview.conflicts.len(), 1);
+        assert_eq!(
+            preview.conflicts[0].manual_order,
+            ["ENG-1", "ENG-2", "ENG-3", "ENG-4"]
+        );
+        assert_eq!(
+            preview.conflicts[0].priority_order,
+            ["ENG-1", "ENG-2", "ENG-4", "ENG-3"]
+        );
+        assert!(!preview.applicable);
+        assert!(preview.changes.is_empty());
+
+        workspace_fixture(&mut fixture, &projects, &[]);
+        let error = Linear::new(&mut fixture)
+            .workspace_apply_with_sequences(&preview.digest, &[], &preferences, sequences)
+            .unwrap_err();
+        assert!(error.to_string().contains("unresolved execution order"));
+        assert!(fixture.0.is_empty());
+    }
+
+    for (preference, index, input) in [
+        (TiePreference::Manual, 2, json!({"prioritySortOrder": 25.0})),
+        (TiePreference::Priority, 3, json!({"sortOrder": 25.0})),
+    ] {
+        let preferences = BTreeMap::from([("project".into(), preference)]);
+        workspace_fixture(&mut fixture, &projects, &[]);
+        let preview = Linear::new(&mut fixture)
+            .workspace_plan_with_sequences(&[], &preferences, &partial)
+            .unwrap();
+        assert!(preview.applicable);
+        assert_eq!(preview.conflicts[0].preference, Some(preference));
+        assert_eq!(preview.changes.len(), 1);
+        assert_eq!(preview.changes[0].id, issues[index].info.id);
+
+        let mut updated = issues.clone();
+        updated[index].info.updated_at = "after update".into();
+        match preference {
+            TiePreference::Manual => updated[index].priority_sort_order = 25.0,
+            TiePreference::Priority => updated[index].sort_order = 25.0,
+        }
+        workspace_fixture(&mut fixture, &projects, &[]);
+        fixture.guard(&issues[index], None);
+        fixture.add(
+            "UpdateIssue",
+            json!({"id": issues[index].info.id, "input": input}),
+            json!({"issueUpdate": {"success": true, "issue": updated[index]}}),
+        );
+        workspace_fixture(&mut fixture, &[("project", &updated), ("other", &[])], &[]);
+        let applied = Linear::new(&mut fixture)
+            .workspace_apply_with_sequences(&preview.digest, &[], &preferences, &partial)
+            .unwrap();
+        assert_eq!(applied.updated_issues, 1);
+        assert!(fixture.0.is_empty());
+    }
+}
+
+#[test]
 fn workspace_sequence_resolves_a_third_order_and_verifies_exact_ranks() {
     let mut original = [
         assigned("a", "one", 3, 10.0),
@@ -607,15 +689,21 @@ fn workspace_sequence_resolves_a_third_order_and_verifies_exact_ranks() {
     }
     let projects = [("one", original.as_slice()), ("two", unrelated.as_slice())];
     let preferences = BTreeMap::new();
-    let sequences = ["ENG-4,ENG-5".into(), " eng-2 , ENG-1 ".into()];
+    let sequences = ["ENG-4,ENG-5".into(), " eng-2 , ENG-1, ENG-3 ".into()];
     let mut fixture = Fixture::default();
     workspace_fixture(&mut fixture, &projects, &[]);
     let preview = Linear::new(&mut fixture)
         .workspace_plan_with_sequences(&[], &preferences, &sequences)
         .unwrap();
     assert!(preview.applicable);
-    assert_eq!(preview.sequences, [["ENG-2", "ENG-1"], ["ENG-4", "ENG-5"]]);
-    assert_eq!(preview.conflicts[0].sequences, [["ENG-2", "ENG-1"]]);
+    assert_eq!(
+        preview.sequences,
+        [vec!["ENG-2", "ENG-1", "ENG-3"], vec!["ENG-4", "ENG-5"]]
+    );
+    assert_eq!(
+        preview.conflicts[0].sequences,
+        [["ENG-2", "ENG-1", "ENG-3"]]
+    );
     assert_eq!(
         preview.conflicts[0].manual_order,
         ["ENG-1", "ENG-2", "ENG-3"]
@@ -637,7 +725,12 @@ fn workspace_sequence_resolves_a_third_order_and_verifies_exact_ranks() {
 
     workspace_fixture(&mut fixture, &projects, &[]);
     let stale = Linear::new(&mut fixture)
-        .workspace_apply_with_sequences(&preview.digest, &[], &preferences, &["ENG-1,ENG-2".into()])
+        .workspace_apply_with_sequences(
+            &preview.digest,
+            &[],
+            &preferences,
+            &["ENG-1,ENG-2,ENG-3".into(), "ENG-4,ENG-5".into()],
+        )
         .unwrap_err();
     assert!(stale.to_string().contains("stale plan"));
 
@@ -661,7 +754,7 @@ fn workspace_sequence_resolves_a_third_order_and_verifies_exact_ranks() {
     }
     workspace_fixture(&mut fixture, &[("one", &updated), ("two", &unrelated)], &[]);
     let mut client = Linear::new(&mut fixture);
-    let sequences = ["ENG-2,ENG-1".into(), "ENG-4,ENG-5".into()];
+    let sequences = ["ENG-2,ENG-1,ENG-3".into(), "ENG-4,ENG-5".into()];
     let error = client
         .workspace_apply_with_sequences(&preview.digest, &[], &preferences, &sequences)
         .unwrap_err();
@@ -745,6 +838,8 @@ fn workspace_sequences_accept_joint_promotions_and_reject_split_buckets() {
     let preview = Linear::new(&mut fixture)
         .workspace_plan_with_sequences(&[], &preferences, &sequences)
         .unwrap();
+    assert!(preview.applicable);
+    assert!(preview.conflicts.is_empty());
     workspace_fixture(&mut fixture, &projects, &edges);
     let mut promoted = one.clone();
     for (before, after) in one[..2].iter().zip(&mut promoted[..2]) {

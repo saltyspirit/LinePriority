@@ -45,7 +45,7 @@ linepriority workspace
 
 Use `--prefer-manual` instead if the manual view is correct. Give each option the UUID of the project it applies to. Repeat all choices and priority locks when you apply the plan. A preference breaks ties between ready issues. It cannot put a dependent ahead of its blocker.
 
-If neither view matches an agreed sequence, list the issue identifiers in the intended order. Use open issues from one project and one priority. Repeat `--sequence` for separate lists. An issue can appear only once. The CLI does not infer a dependency from a number in an issue title.
+If neither view matches an agreed sequence, list the issue identifiers in the intended order. For a conflict, include the entire group at that priority in one list, or explicitly select the manual or priority view for the remaining issues. Repeat `--sequence` for separate lists. An issue can appear only once. The CLI does not infer a dependency from a number in an issue title.
 
 ```sh
 linepriority workspace --sequence ENG-3,ENG-1,ENG-2

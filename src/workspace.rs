@@ -75,10 +75,14 @@ impl WorkspaceSnapshot {
         let locks = normalized_locks(locks);
         let sequences = normalized_sequences(sequences)?;
         let mut proposal = propose(&snapshots, &locks, preferences, &sequences, true)?;
-        let applicable = proposal
-            .conflicts
-            .iter()
-            .all(|conflict| conflict.preference.is_some() || !conflict.sequences.is_empty());
+        let applicable = proposal.conflicts.iter().all(|conflict| {
+            // Sequence validation guarantees distinct members of this project and priority.
+            conflict.preference.is_some()
+                || conflict
+                    .sequences
+                    .iter()
+                    .any(|sequence| sequence.len() == conflict.manual_order.len())
+        });
         if !applicable {
             proposal.changes.clear();
         }

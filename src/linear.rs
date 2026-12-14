@@ -197,7 +197,7 @@ impl<'a, T: Transport> Linear<'a, T> {
         let mut plan = expected.plan(locks, preferences, sequences)?;
         ensure!(
             plan.applicable,
-            "unresolved execution order conflicts; preview the workspace with --sequence or a project preference"
+            "unresolved execution order conflicts; resolve each group with a full --sequence or an explicit preference for its project"
         );
         ensure_digest(&plan.digest, digest)?;
 
