@@ -93,6 +93,29 @@ fn plans_after_paginating_issues_and_both_relation_directions() {
 }
 
 #[test]
+fn plan_and_apply_stop_as_soon_as_the_project_is_archived() {
+    let a = issue("a", "T-1", 0, 10.0);
+    let b = issue("b", "T-2", 1, 20.0);
+    let mut fixture = Fixture::default();
+    project_fixture(&mut fixture, &a, &b);
+    let preview = Linear::new(&mut fixture).plan("project", &[]).unwrap();
+    assert!(!preview.changes.is_empty());
+
+    project_fixture(&mut fixture, &a, &b);
+    let mut archived = fixture.0.pop_front().unwrap();
+    archived.2["data"]["project"]["archivedAt"] = json!("archived");
+    fixture.0 = VecDeque::from([archived.clone(), archived]);
+
+    let mut client = Linear::new(&mut fixture);
+    let plan_error = client.plan("project", &[]).unwrap_err();
+    let apply_error = client.apply("project", &preview.digest, &[]).unwrap_err();
+
+    assert_eq!(plan_error.to_string(), "project project is archived");
+    assert_eq!(apply_error.to_string(), "project project is archived");
+    assert!(fixture.0.is_empty());
+}
+
+#[test]
 fn apply_rejects_a_stale_digest_when_only_updated_at_changed() {
     let mut a = issue("a", "T-1", 0, 10.0);
     let b = issue("b", "T-2", 1, 20.0);

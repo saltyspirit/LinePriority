@@ -1,6 +1,7 @@
 mod common;
 
 use common::{issue, snapshot};
+use sha2::{Digest, Sha256};
 
 #[test]
 fn blockers_inherit_urgency_and_ready_issues_keep_rank_order() {
@@ -21,6 +22,43 @@ fn blockers_inherit_urgency_and_ready_issues_keep_rank_order() {
     );
     let promotion = plan.changes.iter().find(|change| change.id == "a").unwrap();
     assert_eq!(promotion.priority, Some(1));
+}
+
+#[test]
+fn three_issue_chain_promotes_both_blockers_and_orders_them_first() {
+    let a = issue("a", "T-1", 0, 30.0);
+    let b = issue("b", "T-2", 4, 20.0);
+    let c = issue("c", "T-3", 1, 10.0);
+    let plan = snapshot(vec![c, b, a], &[("a", "b"), ("b", "c")])
+        .plan(&[])
+        .unwrap();
+
+    assert_eq!(
+        plan.order
+            .iter()
+            .map(|issue| (issue.identifier.as_str(), issue.priority))
+            .collect::<Vec<_>>(),
+        [("T-1", 1), ("T-2", 1), ("T-3", 1)]
+    );
+    assert_eq!(
+        plan.changes
+            .iter()
+            .filter_map(|change| change
+                .priority
+                .map(|priority| (change.id.as_str(), priority)))
+            .collect::<Vec<_>>(),
+        [("a", 1), ("b", 1)]
+    );
+}
+
+#[test]
+fn archived_snapshot_cannot_be_planned() {
+    let mut snapshot = snapshot(vec![], &[]);
+    snapshot.project.archived_at = Some("archived".into());
+
+    let error = snapshot.plan(&[]).unwrap_err();
+
+    assert_eq!(error.to_string(), "project project is archived");
 }
 
 #[test]
@@ -166,6 +204,28 @@ fn digest_is_independent_of_issue_and_relation_order_and_signed_zero() {
 
     assert_eq!(plan.digest, normalized.digest);
     assert_ne!(plan.digest, original.plan(&[]).unwrap().digest);
+}
+
+#[test]
+fn digest_includes_proposed_order_and_changes() {
+    let a = issue("a", "T-1", 0, 20.0);
+    let b = issue("b", "T-2", 1, 10.0);
+    let snapshot = snapshot(vec![a, b], &[("a", "b")]);
+    let mut plan = snapshot.plan(&["T-2".into()]).unwrap();
+    let digest = |order: &[_], changes: &[_]| {
+        let payload = ("linepriority/v2", &snapshot, &plan.locks, order, changes);
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&payload).unwrap())
+        )
+    };
+
+    assert_eq!(plan.digest, digest(&plan.order, &plan.changes));
+    plan.order.reverse();
+    assert_ne!(plan.digest, digest(&plan.order, &plan.changes));
+    plan.order.reverse();
+    plan.changes[0].priority = Some(2);
+    assert_ne!(plan.digest, digest(&plan.order, &plan.changes));
 }
 
 #[test]

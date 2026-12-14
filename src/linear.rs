@@ -91,7 +91,7 @@ impl<'a, T: Transport> Linear<'a, T> {
         let plan = expected.plan(locks)?;
         ensure!(
             plan.digest == digest,
-            "stale plan: current project snapshot or locks differ from the supplied digest"
+            "stale plan: supplied digest does not match the current snapshot, locks, and proposal"
         );
         let count = plan.changes.len();
         if count == 0 {
@@ -274,6 +274,7 @@ impl<'a, T: Transport> Linear<'a, T> {
                 page.info.id == project_id && !page.info.updated_at.is_empty(),
                 "invalid project identity or timestamp"
             );
+            page.info.ensure_active()?;
             if let Some(first) = &project {
                 ensure!(*first == page.info, "project changed during pagination");
             } else {

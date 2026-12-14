@@ -22,6 +22,17 @@ pub struct Project {
     pub archived_at: Option<String>,
 }
 
+impl Project {
+    fn ensure_active(&self) -> Result<()> {
+        ensure!(
+            self.archived_at.is_none(),
+            "project {} is archived",
+            self.id
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct State {
     pub id: String,
@@ -155,6 +166,7 @@ pub struct Change {
 
 impl Snapshot {
     pub fn plan(&self, locks: &[String]) -> Result<Plan> {
+        self.project.ensure_active()?;
         let mut snapshot = self.clone();
         for issue in &mut snapshot.issues {
             if issue.sort_order == 0.0 {
@@ -169,10 +181,6 @@ impl Snapshot {
             .sort_unstable_by(|a, b| a.info.id.cmp(&b.info.id));
         snapshot.relations.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         let locks: BTreeSet<_> = locks.iter().map(|lock| lock.to_ascii_uppercase()).collect();
-        let digest = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&("linepriority/v1", &snapshot, &locks))?)
-        );
 
         let mut issues = Vec::new();
         let mut endpoints = BTreeMap::new();
@@ -310,20 +318,13 @@ impl Snapshot {
                 )
             })
             .collect();
-        let mut plan = Plan {
-            project_id: snapshot.project.id,
-            digest,
-            locks,
-            order: Vec::new(),
-            changes: Vec::new(),
-        };
+        let mut planned_order = Vec::with_capacity(order.len());
+        let mut changes = Vec::new();
         for (position, i) in order.into_iter().enumerate() {
             let issue = issues[i];
             let priority = if urgency[i] == 5 { 0 } else { urgency[i] };
             let raised = priority != issue.priority;
-            let locked = plan
-                .locks
-                .contains(&issue.info.identifier.to_ascii_uppercase());
+            let locked = locks.contains(&issue.info.identifier.to_ascii_uppercase());
             ensure!(
                 !locked || !raised,
                 "locked priority conflict for {}: {} would have to become {}",
@@ -335,7 +336,7 @@ impl Snapshot {
             let priority_sort_order = (priority_sort[position] != issue.priority_sort_order)
                 .then_some(priority_sort[position]);
             if raised || sort_order.is_some() || priority_sort_order.is_some() {
-                plan.changes.push(Change {
+                changes.push(Change {
                     id: issue.info.id.clone(),
                     identifier: issue.info.identifier.clone(),
                     priority: raised.then_some(priority),
@@ -343,7 +344,7 @@ impl Snapshot {
                     priority_sort_order,
                 });
             }
-            plan.order.push(PlannedIssue {
+            planned_order.push(PlannedIssue {
                 id: issue.info.id.clone(),
                 identifier: issue.info.identifier.clone(),
                 original_priority: issue.priority,
@@ -360,7 +361,21 @@ impl Snapshot {
                     .collect(),
             });
         }
-        Ok(plan)
+        let payload = (
+            "linepriority/v2",
+            &snapshot,
+            &locks,
+            &planned_order,
+            &changes,
+        );
+        let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&payload)?));
+        Ok(Plan {
+            project_id: snapshot.project.id,
+            digest,
+            locks,
+            order: planned_order,
+            changes,
+        })
     }
 }
 
