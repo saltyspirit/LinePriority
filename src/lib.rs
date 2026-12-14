@@ -1,6 +1,8 @@
 mod linear;
-pub use linear::{Applied, Http, Linear, Transport};
+pub use linear::{Applied, Http, Linear, Transport, WorkspaceApplied};
 mod rank;
+mod workspace;
+pub use workspace::{CrossProjectEdge, WorkspaceIssue, WorkspacePlan, WorkspaceProject};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -164,9 +166,116 @@ pub struct Change {
     pub priority_sort_order: Option<f64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TiePreference {
+    Manual,
+    Priority,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrderConflict {
+    pub project_id: String,
+    pub priority: u8,
+    pub manual_order: Vec<String>,
+    pub priority_order: Vec<String>,
+    pub preference: Option<TiePreference>,
+}
+
+fn execution_order(
+    issues: &[&Issue],
+    urgency: &[u8],
+    preferences: &BTreeMap<String, TiePreference>,
+) -> (Vec<usize>, Vec<OrderConflict>) {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for (slot, issue) in issues.iter().enumerate() {
+        groups
+            .entry((issue.info.project_id().unwrap().to_owned(), issue.priority))
+            .or_default()
+            .push(slot);
+    }
+
+    let mut conflicts = Vec::new();
+    let mut ready_slots = vec![0; issues.len()];
+    for ((project_id, priority), mut slots) in groups {
+        let preference = preferences.get(&project_id).copied();
+        let mut manual = slots.clone();
+        // Use the other rank to break exact ties before comparing the two sequences.
+        manual.sort_by(|&a, &b| {
+            let (a, b) = (issues[a], issues[b]);
+            a.sort_order
+                .total_cmp(&b.sort_order)
+                .then_with(|| a.priority_sort_order.total_cmp(&b.priority_sort_order))
+        });
+        let mut prioritized = manual.clone();
+        prioritized.sort_by(|&a, &b| {
+            issues[a]
+                .priority_sort_order
+                .total_cmp(&issues[b].priority_sort_order)
+        });
+        if manual != prioritized {
+            let identifiers = |order: &[usize]| {
+                order
+                    .iter()
+                    .map(|&i| issues[i].info.identifier.clone())
+                    .collect()
+            };
+            conflicts.push(OrderConflict {
+                project_id,
+                priority,
+                manual_order: identifiers(&manual),
+                priority_order: identifiers(&prioritized),
+                preference,
+            });
+        }
+        let mut selected = match preference {
+            Some(TiePreference::Priority) => prioritized,
+            _ => manual,
+        };
+        // Reassign existing slots only among peers with the same inherited urgency.
+        // Stable sorting retains the selected sequence within each urgency level.
+        slots.sort_by_key(|&i| urgency[i]);
+        selected.sort_by_key(|&i| urgency[i]);
+        for (slot, i) in slots.into_iter().zip(selected) {
+            ready_slots[i] = slot;
+        }
+    }
+    (ready_slots, conflicts)
+}
+
 impl Snapshot {
     pub fn plan(&self, locks: &[String]) -> Result<Plan> {
-        self.project.ensure_active()?;
+        let snapshot = self.canonical();
+        let locks = normalized_locks(locks);
+        let proposal = propose(
+            std::slice::from_ref(&snapshot),
+            &locks,
+            &BTreeMap::new(),
+            false,
+        )?;
+        if let Some(conflict) = proposal.conflicts.first() {
+            bail!(
+                "execution order conflict in project {} for priority {}: manual [{}], priority [{}]. Resolve with linepriority workspace",
+                conflict.project_id,
+                conflict.priority,
+                conflict.manual_order.join(", "),
+                conflict.priority_order.join(", ")
+            );
+        }
+        let order: Vec<_> = proposal.order.into_iter().map(|item| item.issue).collect();
+        let changes = proposal.changes;
+        let digest = digest(&("linepriority/v2", &snapshot, &locks, &order, &changes))?;
+        Ok(Plan {
+            project_id: snapshot.project.id,
+            digest,
+            locks,
+            order,
+            changes,
+        })
+    }
+
+    fn canonical(&self) -> Self {
         let mut snapshot = self.clone();
         for issue in &mut snapshot.issues {
             if issue.sort_order == 0.0 {
@@ -180,11 +289,45 @@ impl Snapshot {
             .issues
             .sort_unstable_by(|a, b| a.info.id.cmp(&b.info.id));
         snapshot.relations.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-        let locks: BTreeSet<_> = locks.iter().map(|lock| lock.to_ascii_uppercase()).collect();
+        snapshot
+    }
+}
 
-        let mut issues = Vec::new();
-        let mut endpoints = BTreeMap::new();
-        let mut identifiers = BTreeSet::new();
+fn normalized_locks(locks: &[String]) -> BTreeSet<String> {
+    locks.iter().map(|lock| lock.to_ascii_uppercase()).collect()
+}
+
+fn digest(payload: &impl Serialize) -> Result<String> {
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(payload)?)
+    ))
+}
+
+struct Proposal {
+    order: Vec<WorkspaceIssue>,
+    changes: Vec<Change>,
+    conflicts: Vec<OrderConflict>,
+    cross_project_edges: Vec<CrossProjectEdge>,
+}
+
+fn propose(
+    snapshots: &[Snapshot],
+    locks: &BTreeSet<String>,
+    preferences: &BTreeMap<String, TiePreference>,
+    workspace: bool,
+) -> Result<Proposal> {
+    let projects: BTreeMap<_, _> = snapshots
+        .iter()
+        .enumerate()
+        .map(|(i, snapshot)| (snapshot.project.id.as_str(), i))
+        .collect();
+    let mut issues = Vec::new();
+    let mut endpoints = BTreeMap::new();
+    let mut identifiers = BTreeSet::new();
+    let mut open_identifiers = BTreeSet::new();
+    for snapshot in snapshots {
+        snapshot.project.ensure_active()?;
         for issue in &snapshot.issues {
             issue.info.validate()?;
             ensure!(
@@ -199,8 +342,9 @@ impl Snapshot {
                 "duplicate project issue {}",
                 issue.info.id
             );
+            let identifier = issue.info.identifier.to_ascii_uppercase();
             ensure!(
-                identifiers.insert(issue.info.identifier.to_ascii_uppercase()),
+                identifiers.insert(identifier.clone()),
                 "duplicate issue identifier {}",
                 issue.info.identifier
             );
@@ -216,111 +360,146 @@ impl Snapshot {
             );
             if issue.info.is_open()? {
                 issues.push(issue);
+                open_identifiers.insert(identifier);
             }
         }
-        let open_identifiers: BTreeSet<_> = issues
-            .iter()
-            .map(|issue| issue.info.identifier.to_ascii_uppercase())
-            .collect();
-        if let Some(lock) = locks.difference(&open_identifiers).next() {
-            bail!("locked issue {lock} is not open in this project");
-        }
-        issues.sort_unstable_by(|a, b| {
-            a.sort_order
-                .total_cmp(&b.sort_order)
-                .then_with(|| a.info.id.cmp(&b.info.id))
-        });
-        let index: BTreeMap<_, _> = issues
-            .iter()
-            .enumerate()
-            .map(|(i, issue)| (issue.info.id.as_str(), i))
-            .collect();
-        let mut incoming = vec![BTreeSet::new(); issues.len()];
-        let mut outgoing = vec![BTreeSet::new(); issues.len()];
-        let mut relation_ids = BTreeSet::new();
-        for relation in &snapshot.relations {
-            ensure!(
-                !relation.id.is_empty() && !relation.updated_at.is_empty(),
-                "incomplete relation metadata"
-            );
-            ensure!(
-                relation_ids.insert(&relation.id),
-                "duplicate relation {}",
-                relation.id
-            );
-            let (blocker, blocked) = (&relation.issue, &relation.related_issue);
-            for endpoint in [blocker, blocked] {
-                endpoint.validate()?;
-                if let Some(known) = endpoints.get(endpoint.id.as_str()) {
-                    ensure!(
-                        *known == endpoint,
-                        "inconsistent relation endpoint {}",
-                        endpoint.identifier
-                    );
-                } else {
-                    ensure!(
-                        endpoint.project_id() != Some(&snapshot.project.id),
-                        "missing project issue {}",
-                        endpoint.identifier
-                    );
-                    endpoints.insert(&endpoint.id, endpoint);
-                }
-            }
-            if relation.kind == "blocks"
-                && relation.archived_at.is_none()
-                && blocker.is_open()?
-                && blocked.is_open()?
-            {
-                let from = index.get(blocker.id.as_str());
-                let to = index.get(blocked.id.as_str());
-                let (&from, &to) = from.zip(to).with_context(|| {
-                    format!(
-                        "cross-project conflict: {} blocks {}",
-                        blocker.identifier, blocked.identifier
-                    )
-                })?;
-                outgoing[from].insert(to);
-                incoming[to].insert(from);
+    }
+    if let Some(lock) = locks.difference(&open_identifiers).next() {
+        let scope = if workspace {
+            "an active workspace project"
+        } else {
+            "this project"
+        };
+        bail!("locked issue {lock} is not open in {scope}");
+    }
+    issues.sort_unstable_by(|a, b| {
+        a.sort_order
+            .total_cmp(&b.sort_order)
+            .then_with(|| a.info.id.cmp(&b.info.id))
+    });
+    let index: BTreeMap<_, _> = issues
+        .iter()
+        .enumerate()
+        .map(|(i, issue)| (issue.info.id.as_str(), i))
+        .collect();
+    let issue_projects: Vec<_> = issues
+        .iter()
+        .map(|issue| projects[issue.info.project_id().unwrap()])
+        .collect();
+    let mut incoming = vec![BTreeSet::new(); issues.len()];
+    let mut outgoing = vec![BTreeSet::new(); issues.len()];
+    let mut components: Vec<_> = (0..projects.len()).collect();
+    let mut cross_project_edges = Vec::new();
+    for (relation, seen) in collect_relations(snapshots, &projects, endpoints)?.into_values() {
+        let (blocker, blocked) = (&relation.issue, &relation.related_issue);
+        let from = index.get(blocker.id.as_str());
+        let to = index.get(blocked.id.as_str());
+        for (endpoint, position) in [(blocker, from), (blocked, to)] {
+            if let Some(&i) = position {
+                ensure!(
+                    seen.contains(&issue_projects[i]),
+                    "relation {} is missing from one direction for {}",
+                    relation.id,
+                    endpoint.identifier
+                );
             }
         }
-        let mut urgency: Vec<_> = issues
-            .iter()
-            .map(|issue| {
-                if issue.priority == 0 {
-                    5
-                } else {
-                    issue.priority
-                }
-            })
-            .collect();
-        for &i in topo(&incoming, &outgoing, &urgency)?.iter().rev() {
-            for &j in &outgoing[i] {
-                urgency[i] = urgency[i].min(urgency[j]);
-            }
+        if relation.kind != "blocks"
+            || relation.archived_at.is_some()
+            || !blocker.is_open()?
+            || !blocked.is_open()?
+        {
+            continue;
         }
-        let order = topo(&incoming, &outgoing, &urgency)?;
+        let (&from, &to) = from.zip(to).with_context(|| {
+            let reason = if workspace {
+                "open blocking endpoint outside active workspace snapshots"
+            } else {
+                "cross-project conflict"
+            };
+            format!(
+                "{reason}: {} blocks {}",
+                blocker.identifier, blocked.identifier
+            )
+        })?;
+        outgoing[from].insert(to);
+        incoming[to].insert(from);
+        if issue_projects[from] != issue_projects[to] {
+            let a = component(&mut components, issue_projects[from]);
+            let b = component(&mut components, issue_projects[to]);
+            components[a.max(b)] = a.min(b);
+            cross_project_edges.push(CrossProjectEdge {
+                relation_id: relation.id.clone(),
+                blocker: blocker.clone(),
+                dependent: blocked.clone(),
+            });
+        }
+    }
+
+    let mut urgency: Vec<_> = issues
+        .iter()
+        .map(|issue| {
+            if issue.priority == 0 {
+                5
+            } else {
+                issue.priority
+            }
+        })
+        .collect();
+    let manual_slots: Vec<_> = (0..issues.len()).collect();
+    for &i in topo(&incoming, &outgoing, &urgency, &manual_slots)?
+        .iter()
+        .rev()
+    {
+        for &j in &outgoing[i] {
+            urgency[i] = urgency[i].min(urgency[j]);
+        }
+    }
+    let (ready_slots, conflicts) = execution_order(&issues, &urgency, preferences);
+    let mut orders = BTreeMap::<_, Vec<_>>::new();
+    for i in topo(&incoming, &outgoing, &urgency, &ready_slots)? {
+        orders
+            .entry(component(&mut components, issue_projects[i]))
+            .or_default()
+            .push(i);
+    }
+    let mut order = Vec::with_capacity(issues.len());
+    let mut changes = Vec::new();
+    let mut positions = vec![0; issues.len()];
+    for component_order in orders.values() {
         let sort = rank::ranks(
-            &order
+            &component_order
                 .iter()
                 .map(|&i| issues[i].sort_order)
                 .collect::<Vec<_>>(),
         );
-        // Inherited urgency keeps priority groups contiguous in the final order.
-        // Linear compares prioritySortOrder only within each priority group.
-        let priority_sort: Vec<_> = order
+        // Inherited urgency makes each resulting priority group contiguous.
+        let priority_ranks = |group: &[usize]| {
+            rank::ranks(
+                &group
+                    .iter()
+                    .map(|&i| issues[i].priority_sort_order)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut priority_sort: Vec<_> = component_order
             .chunk_by(|&a, &b| urgency[a] == urgency[b])
-            .flat_map(|group| {
-                rank::ranks(
-                    &group
-                        .iter()
-                        .map(|&i| issues[i].priority_sort_order)
-                        .collect::<Vec<_>>(),
-                )
-            })
+            .flat_map(priority_ranks)
             .collect();
-        let mut planned_order = Vec::with_capacity(order.len());
-        let mut changes = Vec::new();
-        for (position, i) in order.into_iter().enumerate() {
+        for (position, &i) in component_order.iter().enumerate() {
+            positions[i] = position;
+        }
+        // Keep priority groups' existing ranks unless a cross-project edge needs
+        // a common rank sequence even across different urgency levels.
+        if component_order.iter().any(|&i| {
+            outgoing[i].iter().any(|&j| {
+                issue_projects[i] != issue_projects[j]
+                    && priority_sort[positions[i]] >= priority_sort[positions[j]]
+            })
+        }) {
+            priority_sort = priority_ranks(component_order);
+        }
+        for ((&i, sort), priority_sort) in component_order.iter().zip(sort).zip(priority_sort) {
             let issue = issues[i];
             let priority = if urgency[i] == 5 { 0 } else { urgency[i] };
             let raised = priority != issue.priority;
@@ -332,9 +511,9 @@ impl Snapshot {
                 issue.priority,
                 priority
             );
-            let sort_order = (sort[position] != issue.sort_order).then_some(sort[position]);
-            let priority_sort_order = (priority_sort[position] != issue.priority_sort_order)
-                .then_some(priority_sort[position]);
+            let sort_order = (sort != issue.sort_order).then_some(sort);
+            let priority_sort_order =
+                (priority_sort != issue.priority_sort_order).then_some(priority_sort);
             if raised || sort_order.is_some() || priority_sort_order.is_some() {
                 changes.push(Change {
                     id: issue.info.id.clone(),
@@ -344,59 +523,107 @@ impl Snapshot {
                     priority_sort_order,
                 });
             }
-            planned_order.push(PlannedIssue {
-                id: issue.info.id.clone(),
-                identifier: issue.info.identifier.clone(),
-                original_priority: issue.priority,
-                priority,
-                locked,
-                blocked_by: incoming[i]
-                    .iter()
-                    .map(|&j| issues[j].info.identifier.clone())
-                    .collect(),
-                raises_priority: outgoing[i]
-                    .iter()
-                    .filter(|&&j| raised && urgency[j] == urgency[i])
-                    .map(|&j| issues[j].info.identifier.clone())
-                    .collect(),
+            order.push(WorkspaceIssue {
+                project_id: snapshots[issue_projects[i]].project.id.clone(),
+                issue: PlannedIssue {
+                    id: issue.info.id.clone(),
+                    identifier: issue.info.identifier.clone(),
+                    original_priority: issue.priority,
+                    priority,
+                    locked,
+                    blocked_by: incoming[i]
+                        .iter()
+                        .map(|&j| issues[j].info.identifier.clone())
+                        .collect(),
+                    raises_priority: outgoing[i]
+                        .iter()
+                        .filter(|&&j| raised && urgency[j] == urgency[i])
+                        .map(|&j| issues[j].info.identifier.clone())
+                        .collect(),
+                },
             });
         }
-        let payload = (
-            "linepriority/v2",
-            &snapshot,
-            &locks,
-            &planned_order,
-            &changes,
-        );
-        let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&payload)?));
-        Ok(Plan {
-            project_id: snapshot.project.id,
-            digest,
-            locks,
-            order: planned_order,
-            changes,
-        })
     }
+    Ok(Proposal {
+        order,
+        changes,
+        conflicts,
+        cross_project_edges,
+    })
+}
+
+fn collect_relations<'a>(
+    snapshots: &'a [Snapshot],
+    projects: &BTreeMap<&str, usize>,
+    mut endpoints: BTreeMap<&'a str, &'a IssueRef>,
+) -> Result<BTreeMap<&'a str, (&'a Relation, BTreeSet<usize>)>> {
+    let mut relations = BTreeMap::new();
+    for (project, snapshot) in snapshots.iter().enumerate() {
+        for relation in &snapshot.relations {
+            ensure!(
+                !relation.id.is_empty() && !relation.updated_at.is_empty(),
+                "incomplete relation metadata"
+            );
+            let (known, seen) = relations
+                .entry(relation.id.as_str())
+                .or_insert_with(|| (relation, BTreeSet::new()));
+            ensure!(
+                *known == relation && seen.insert(project),
+                "inconsistent or duplicate relation {}",
+                relation.id
+            );
+            for endpoint in [&relation.issue, &relation.related_issue] {
+                endpoint.validate()?;
+                endpoint.is_open()?;
+                if let Some(known) = endpoints.get(endpoint.id.as_str()) {
+                    ensure!(
+                        *known == endpoint,
+                        "inconsistent relation endpoint {}",
+                        endpoint.identifier
+                    );
+                } else {
+                    ensure!(
+                        !endpoint
+                            .project_id()
+                            .is_some_and(|id| projects.contains_key(id)),
+                        "missing project issue {}",
+                        endpoint.identifier
+                    );
+                    endpoints.insert(&endpoint.id, endpoint);
+                }
+            }
+        }
+    }
+    Ok(relations)
+}
+
+fn component(parents: &mut [usize], mut i: usize) -> usize {
+    while parents[i] != i {
+        parents[i] = parents[parents[i]];
+        i = parents[i];
+    }
+    i
 }
 
 fn topo(
     incoming: &[BTreeSet<usize>],
     outgoing: &[BTreeSet<usize>],
     urgency: &[u8],
+    slots: &[usize],
 ) -> Result<Vec<usize>> {
     let mut remaining: Vec<_> = incoming.iter().map(BTreeSet::len).collect();
     let mut ready: BTreeSet<_> = remaining
         .iter()
         .enumerate()
-        .filter_map(|(i, &count)| (count == 0).then_some((urgency[i], i)))
+        .filter_map(|(i, &count)| (count == 0).then_some((urgency[i], slots[i], i)))
         .collect();
     let mut order = Vec::with_capacity(incoming.len());
-    while let Some((_, i)) = ready.pop_first() {
+    while let Some((_, _, i)) = ready.pop_first() {
         order.push(i);
         for &j in &outgoing[i] {
             remaining[j] -= 1;
             if remaining[j] == 0 {
-                ready.insert((urgency[j], j));
+                ready.insert((urgency[j], slots[j], j));
             }
         }
     }

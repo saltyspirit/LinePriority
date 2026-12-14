@@ -1,12 +1,15 @@
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail, ensure};
-use linepriority::{Http, Linear};
+use linepriority::{Http, Linear, TiePreference};
 
 const USAGE: &str = "Usage:
   linepriority plan PROJECT_UUID [--lock IDENTIFIER]...
-  linepriority apply PROJECT_UUID DIGEST [--lock IDENTIFIER]...";
+  linepriority apply PROJECT_UUID DIGEST [--lock IDENTIFIER]...
+  linepriority workspace [--lock IDENTIFIER]... [--prefer-priority PROJECT_UUID]... [--prefer-manual PROJECT_UUID]...
+  linepriority workspace apply DIGEST [--lock IDENTIFIER]... [--prefer-priority PROJECT_UUID]... [--prefer-manual PROJECT_UUID]...";
 
 fn main() -> ExitCode {
     if let Err(error) = run() {
@@ -26,29 +29,101 @@ fn run() -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
-    ensure!(command == "plan" || command == "apply", "{USAGE}");
+    ensure!(
+        matches!(command.as_str(), "plan" | "apply" | "workspace"),
+        "{USAGE}"
+    );
 
     let mut positional = Vec::new();
     let mut locks = Vec::new();
+    let mut preferences = BTreeMap::new();
     while let Some(arg) = args.next().transpose()? {
-        if arg == "--lock" {
-            let lock = args
-                .next()
-                .transpose()?
-                .context("--lock requires IDENTIFIER")?;
-            ensure!(
-                !lock.is_empty() && !lock.starts_with('-'),
-                "--lock requires IDENTIFIER"
-            );
-            locks.push(lock);
-        } else if arg.starts_with('-') {
-            bail!("unknown option {arg}\n{USAGE}");
-        } else {
-            positional.push(arg);
+        match arg.as_str() {
+            "--lock" => {
+                let lock = args
+                    .next()
+                    .transpose()?
+                    .context("--lock requires IDENTIFIER")?;
+                ensure!(
+                    !lock.is_empty() && !lock.starts_with('-'),
+                    "--lock requires IDENTIFIER"
+                );
+                locks.push(lock);
+            }
+            "--prefer-priority" | "--prefer-manual" if command == "workspace" => {
+                let value = args
+                    .next()
+                    .transpose()?
+                    .with_context(|| format!("{arg} requires PROJECT_UUID"))?;
+                let project = project_uuid(&value)?;
+                let preference = if arg == "--prefer-priority" {
+                    TiePreference::Priority
+                } else {
+                    TiePreference::Manual
+                };
+                let previous = preferences.insert(project.clone(), preference);
+                ensure!(
+                    previous.is_none_or(|previous| previous == preference),
+                    "conflicting order preferences for project {project}"
+                );
+            }
+            _ if arg.starts_with('-') => bail!("unknown option {arg}\n{USAGE}"),
+            _ => positional.push(arg),
         }
     }
 
-    let project = positional.first().context("missing PROJECT_UUID")?;
+    let (project, digest) = if command == "workspace" {
+        let digest = match positional.as_slice() {
+            [] => None,
+            [apply] if apply == "apply" => bail!("workspace apply requires DIGEST"),
+            [apply, digest] if apply == "apply" => Some(plan_digest(digest)?),
+            _ => bail!("{USAGE}"),
+        };
+        (None, digest)
+    } else {
+        let project = project_uuid(positional.first().context("missing PROJECT_UUID")?)?;
+        let digest = if command == "apply" {
+            Some(plan_digest(
+                positional.get(1).context("apply requires DIGEST")?,
+            )?)
+        } else {
+            None
+        };
+        ensure!(
+            positional.len() == 1 + usize::from(digest.is_some()),
+            "{USAGE}"
+        );
+        (Some(project), digest)
+    };
+
+    let mut http = Http::from_env()?;
+    let mut linear = Linear::new(&mut http);
+    let mut stdout = io::stdout().lock();
+    match (project, digest) {
+        (Some(project), Some(digest)) => {
+            serde_json::to_writer_pretty(&mut stdout, &linear.apply(&project, &digest, &locks)?)?;
+        }
+        (Some(project), None) => {
+            serde_json::to_writer_pretty(&mut stdout, &linear.plan(&project, &locks)?)?;
+        }
+        (None, Some(digest)) => {
+            serde_json::to_writer_pretty(
+                &mut stdout,
+                &linear.workspace_apply(&digest, &locks, &preferences)?,
+            )?;
+        }
+        (None, None) => {
+            serde_json::to_writer_pretty(
+                &mut stdout,
+                &linear.workspace_plan(&locks, &preferences)?,
+            )?;
+        }
+    }
+    writeln!(stdout)?;
+    Ok(())
+}
+
+fn project_uuid(project: &str) -> Result<String> {
     ensure!(
         project.len() == 36
             && project.bytes().enumerate().all(|(index, byte)| {
@@ -60,30 +135,13 @@ fn run() -> Result<()> {
             }),
         "PROJECT_UUID must be a hyphenated UUID"
     );
-    let project = project.to_ascii_lowercase();
-    let digest = if command == "apply" {
-        let digest = positional.get(1).context("apply requires DIGEST")?;
-        ensure!(
-            digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
-            "DIGEST must be a SHA-256 hex string"
-        );
-        Some(digest.to_ascii_lowercase())
-    } else {
-        None
-    };
-    ensure!(
-        positional.len() == 1 + usize::from(digest.is_some()),
-        "{USAGE}"
-    );
+    Ok(project.to_ascii_lowercase())
+}
 
-    let mut http = Http::from_env()?;
-    let mut linear = Linear::new(&mut http);
-    let mut stdout = io::stdout().lock();
-    if let Some(digest) = digest {
-        serde_json::to_writer_pretty(&mut stdout, &linear.apply(&project, &digest, &locks)?)?;
-    } else {
-        serde_json::to_writer_pretty(&mut stdout, &linear.plan(&project, &locks)?)?;
-    }
-    writeln!(stdout)?;
-    Ok(())
+fn plan_digest(digest: &str) -> Result<String> {
+    ensure!(
+        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "DIGEST must be a SHA-256 hex string"
+    );
+    Ok(digest.to_ascii_lowercase())
 }
