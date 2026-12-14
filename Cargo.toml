@@ -1,0 +1,16 @@
+[package]
+name = "linepriority"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "linepriority"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+ureq = { version = "3", features = ["json"] }
+sha2 = "0.10"
