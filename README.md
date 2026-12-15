@@ -1,6 +1,6 @@
 # LinePriority
 
-LinePriority orders open issues in one Linear project. The person or agent that creates an issue sets its priority and records its prerequisites. The Rust CLI puts those prerequisites first. It makes no model calls and needs no database or background service.
+LinePriority puts blockers before the issues they block. It can check one Linear project or follow dependencies across all projects visible to your account. Issues stay in their original projects. The person or agent that creates an issue sets its base priority and records prerequisites in Linear. The Rust CLI needs no model, database or background service.
 
 ## Build and test
 
@@ -27,6 +27,33 @@ The JSON result shows `order`, `changes` and `digest`. Check each proposed promo
 
 To protect a priority that someone set explicitly, add `--lock ENG-42` to both commands. Repeat the flag for each protected issue. A lock protects the priority, not the position. LinePriority cannot infer who set a priority. It does not save locks between runs.
 
+## Check a workspace
+
+```sh
+linepriority workspace
+```
+
+This command previews all projects visible to the current Linear account. Use it only when you have permission to read the whole workspace. It follows open `blocks` links across projects and leaves issues in their original projects. Archived projects and issues with no project stay out of the update.
+
+When manual order and priority order disagree for issues at the same priority, check the project plan before choosing either view. For example, if the priority view already follows the agreed test and review sequence, keep that order:
+
+```sh
+linepriority workspace --prefer-priority "$PROJECT_ID"
+linepriority workspace apply "$DIGEST" --prefer-priority "$PROJECT_ID"
+linepriority workspace
+```
+
+Use `--prefer-manual` instead if the manual view is correct. Give each option the UUID of the project it applies to. Repeat all choices and priority locks when you apply the plan. A preference breaks ties between ready issues. It cannot put a dependent ahead of its blocker.
+
+If neither view matches an agreed sequence, list the issue identifiers in the intended order. For a conflict, include the entire group at that priority in one list, or explicitly select the manual or priority view for the remaining issues. Repeat `--sequence` for separate lists. An issue can appear only once. The CLI does not infer a dependency from a number in an issue title.
+
+```sh
+linepriority workspace --sequence ENG-3,ENG-1,ENG-2
+linepriority workspace apply "$DIGEST" --sequence ENG-3,ENG-1,ENG-2
+```
+
+Check `applicable` before `changes`. If `applicable` is false, the CLI withholds all changes. Inspect `conflicts` and review the complete order before applying a resolution. The digest covers the workspace, its projects, your choices and the proposed changes. Single-project commands never expand their own scope.
+
 ## Apply a reviewed plan
 
 Only apply changes within the scope you have permission to edit. Use the digest from the preview, with the same project and locks.
@@ -45,7 +72,7 @@ If `A` blocks `B` and `B` blocks `C`, making `C` High also raises `A` and `B` to
 - Only open issues participate. Completed, canceled, duplicate and archived issues stay untouched.
 - Among ready issues, urgency comes first. Unassigned priority comes last. Ties use the existing manual position, then the issue ID.
 - LinePriority only raises priority. After a dependency disappears, reassess the base priority in Linear. The CLI has no record of the earlier value.
-- Cycles, incompatible priority locks, incomplete responses and open dependencies across project boundaries stop planning.
+- Cycles, incompatible priority locks and incomplete responses stop the update. A single-project command also stops at an open dependency outside its project. Use a workspace preview to check both ends if you have access.
 - Only `priority`, `sortOrder` and `prioritySortOrder` can change. Filters and groups in Linear can hide the stored order. Compare issues in an ungrouped manual view.
 
 ## Hermes

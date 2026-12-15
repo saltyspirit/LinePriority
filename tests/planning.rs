@@ -4,6 +4,26 @@ use common::{issue, snapshot};
 use sha2::{Digest, Sha256};
 
 #[test]
+fn project_refuses_disagreeing_execution_sequences_for_unprioritized_issues() {
+    let issues = (1..=5)
+        .map(|number| {
+            let mut item = issue(
+                &number.to_string(),
+                &format!("T-{number}"),
+                0,
+                6.0 - f64::from(number),
+            );
+            item.priority_sort_order = f64::from(number);
+            item
+        })
+        .collect();
+    let error = snapshot(issues, &[]).plan(&[]).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("execution order conflict in project project"));
+    assert!(message.contains("T-1") && message.contains("T-5"));
+}
+
+#[test]
 fn blockers_inherit_urgency_and_ready_issues_keep_rank_order() {
     let a = issue("a", "T-1", 0, 40.0);
     let b = issue("b", "T-2", 1, 10.0);
@@ -63,10 +83,10 @@ fn archived_snapshot_cannot_be_planned() {
 
 #[test]
 fn ranking_retains_a_longest_subsequence_in_both_fields() {
-    let a = issue("a", "T-1", 1, 100.0);
-    let mut b = issue("b", "T-2", 1, 400.0);
+    let a = issue("a", "T-1", 0, 100.0);
+    let mut b = issue("b", "T-2", 2, 400.0);
     b.priority_sort_order = 200.0;
-    let mut c = issue("c", "T-3", 1, 200.0);
+    let mut c = issue("c", "T-3", 3, 200.0);
     c.priority_sort_order = 300.0;
     let mut d = issue("d", "T-4", 1, 300.0);
     d.priority_sort_order = 50.0;
@@ -74,17 +94,22 @@ fn ranking_retains_a_longest_subsequence_in_both_fields() {
         .plan(&[])
         .unwrap();
 
+    let rank_changes: Vec<_> = plan
+        .changes
+        .iter()
+        .filter(|change| change.sort_order.is_some() || change.priority_sort_order.is_some())
+        .collect();
     assert_eq!(
-        plan.changes
+        rank_changes
             .iter()
             .map(|change| change.id.as_str())
             .collect::<Vec<_>>(),
         ["b", "d"]
     );
-    assert_eq!(plan.changes[0].sort_order, Some(150.0));
-    assert_eq!(plan.changes[0].priority_sort_order, None);
-    assert_eq!(plan.changes[1].sort_order, None);
-    assert!(plan.changes[1].priority_sort_order.unwrap() > 300.0);
+    assert_eq!(rank_changes[0].sort_order, Some(150.0));
+    assert_eq!(rank_changes[0].priority_sort_order, None);
+    assert_eq!(rank_changes[1].sort_order, None);
+    assert!(rank_changes[1].priority_sort_order.unwrap() > 300.0);
 }
 
 #[test]

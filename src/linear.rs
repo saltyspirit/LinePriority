@@ -7,7 +7,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::{Change, Issue, Plan, Project, Relation, Snapshot, nullable};
+use crate::workspace::WorkspaceSnapshot;
+use crate::{
+    Change, Id, Issue, Plan, Project, Relation, Snapshot, TiePreference, WorkspacePlan,
+    WorkspaceProject, nullable,
+};
 
 const ENDPOINT: &str = "https://api.linear.app/graphql";
 const ISSUE_FIELDS: &str = "id identifier updatedAt archivedAt project { id } state { id type }";
@@ -73,6 +77,14 @@ pub struct Applied {
     pub updated_issues: usize,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceApplied {
+    pub organization_id: String,
+    pub digest: String,
+    pub updated_issues: usize,
+}
+
 pub struct Linear<'a, T> {
     transport: &'a mut T,
 }
@@ -86,29 +98,180 @@ impl<'a, T: Transport> Linear<'a, T> {
         self.snapshot(project_id)?.plan(locks)
     }
 
+    pub fn workspace_plan(
+        &mut self,
+        locks: &[String],
+        preferences: &BTreeMap<String, TiePreference>,
+    ) -> Result<WorkspacePlan> {
+        self.workspace_plan_with_sequences(locks, preferences, &[])
+    }
+
+    pub fn workspace_plan_with_sequences(
+        &mut self,
+        locks: &[String],
+        preferences: &BTreeMap<String, TiePreference>,
+        sequences: &[String],
+    ) -> Result<WorkspacePlan> {
+        self.workspace_snapshot()?
+            .plan(locks, preferences, sequences)
+    }
+
+    fn workspace_snapshot(&mut self) -> Result<WorkspaceSnapshot> {
+        let query = "query WorkspaceProjects($after: String) {
+            organization { id }
+            projects(first: 50, after: $after, includeArchived: true) {
+                nodes { id name updatedAt archivedAt }
+                pageInfo { hasNextPage endCursor }
+            }
+        }";
+        let mut cursor = Cursor::default();
+        let mut organization = None;
+        let mut inventory = BTreeMap::new();
+        loop {
+            let data: WorkspaceData =
+                self.request("WorkspaceProjects", query, json!({"after": cursor.after}))?;
+            ensure!(!data.organization.id.is_empty(), "missing organization ID");
+            let id = organization.get_or_insert_with(|| data.organization.id.clone());
+            ensure!(
+                *id == data.organization.id,
+                "organization changed during pagination"
+            );
+            let more = cursor.advance(&data.projects)?;
+            for mut entry in data.projects.nodes {
+                let id = entry.project.id.clone();
+                ensure!(
+                    !id.is_empty() && !entry.project.updated_at.is_empty(),
+                    "invalid project identity or timestamp"
+                );
+                if entry.project.archived_at.is_some() {
+                    entry.skip_reason = Some("archived");
+                }
+                ensure!(
+                    inventory.insert(id, entry).is_none(),
+                    "duplicate project in workspace pagination"
+                );
+            }
+            if !more {
+                break;
+            }
+        }
+        let projects: Vec<_> = inventory.into_values().collect();
+        let mut snapshots = Vec::new();
+        for entry in &projects {
+            if entry.skip_reason.is_none() {
+                let snapshot = self
+                    .snapshot(&entry.project.id)
+                    .with_context(|| format!("could not read project {}", entry.project.id))?;
+                ensure!(
+                    snapshot.project == entry.project,
+                    "project {} changed since workspace discovery",
+                    entry.project.id
+                );
+                snapshots.push(snapshot);
+            }
+        }
+        Ok(WorkspaceSnapshot {
+            organization_id: organization.context("missing organization")?,
+            projects,
+            snapshots,
+        })
+    }
+
+    pub fn workspace_apply(
+        &mut self,
+        digest: &str,
+        locks: &[String],
+        preferences: &BTreeMap<String, TiePreference>,
+    ) -> Result<WorkspaceApplied> {
+        self.workspace_apply_with_sequences(digest, locks, preferences, &[])
+    }
+
+    pub fn workspace_apply_with_sequences(
+        &mut self,
+        digest: &str,
+        locks: &[String],
+        preferences: &BTreeMap<String, TiePreference>,
+        sequences: &[String],
+    ) -> Result<WorkspaceApplied> {
+        let mut expected = self.workspace_snapshot()?;
+        let mut plan = expected.plan(locks, preferences, sequences)?;
+        ensure!(
+            plan.applicable,
+            "unresolved execution order conflicts; resolve each group with a full --sequence or an explicit preference for its project"
+        );
+        ensure_digest(&plan.digest, digest)?;
+
+        let count = plan.changes.len();
+        if count != 0 {
+            self.write_changes(&mut expected.snapshots, &plan.changes)?;
+            plan = (|| {
+                let observed = self.workspace_snapshot()?;
+                ensure!(
+                    observed.organization_id == expected.organization_id
+                        && observed.projects == expected.projects,
+                    "workspace organization or project inventory changed"
+                );
+                for (observed, expected) in observed.snapshots.iter().zip(&expected.snapshots) {
+                    verify_snapshot(expected, observed)
+                        .with_context(|| format!("project {}", expected.project.id))?;
+                }
+                let verified = observed.plan(locks, preferences, sequences)?;
+                ensure!(
+                    verified.applicable && verified.changes.is_empty(),
+                    "the resulting order still requires changes or has conflicts"
+                );
+                Ok::<_, anyhow::Error>(verified)
+            })()
+            .with_context(|| verification_error(count))?;
+        }
+        Ok(WorkspaceApplied {
+            organization_id: plan.organization_id,
+            digest: plan.digest,
+            updated_issues: count,
+        })
+    }
+
     pub fn apply(&mut self, project_id: &str, digest: &str, locks: &[String]) -> Result<Applied> {
         let mut expected = self.snapshot(project_id)?;
-        let plan = expected.plan(locks)?;
-        ensure!(
-            plan.digest == digest,
-            "stale plan: supplied digest does not match the current snapshot, locks, and proposal"
-        );
+        let mut plan = expected.plan(locks)?;
+        ensure_digest(&plan.digest, digest)?;
         let count = plan.changes.len();
-        if count == 0 {
-            return Ok(Applied {
-                project_id: project_id.into(),
-                digest: plan.digest,
-                updated_issues: 0,
-            });
+        if count != 0 {
+            self.write_changes(std::slice::from_mut(&mut expected), &plan.changes)?;
+            plan = (|| {
+                let observed = self.snapshot(project_id)?;
+                verify_snapshot(&expected, &observed)?;
+                let verified = observed.plan(locks)?;
+                ensure!(
+                    verified.changes.is_empty(),
+                    "the resulting order still requires changes"
+                );
+                Ok::<_, anyhow::Error>(verified)
+            })()
+            .with_context(|| verification_error(count))?;
         }
+        Ok(Applied {
+            project_id: project_id.into(),
+            digest: plan.digest,
+            updated_issues: count,
+        })
+    }
 
-        for (confirmed, change) in plan.changes.iter().enumerate() {
-            let index = expected
-                .issues
-                .binary_search_by(|issue| issue.info.id.cmp(&change.id))
-                .expect("the plan only changes issues in its snapshot");
-            let issue = &mut expected.issues[index];
-            self.guard(issue).with_context(|| {
+    fn write_changes(&mut self, snapshots: &mut [Snapshot], changes: &[Change]) -> Result<()> {
+        let mut timestamps = BTreeMap::new();
+        let count = changes.len();
+        for (confirmed, change) in changes.iter().enumerate() {
+            let (project, issue) = snapshots
+                .iter_mut()
+                .find_map(|snapshot| {
+                    let index = snapshot
+                        .issues
+                        .binary_search_by(|issue| issue.info.id.cmp(&change.id))
+                        .ok()?;
+                    Some((&snapshot.project, &mut snapshot.issues[index]))
+                })
+                .expect("the plan only changes issues in its snapshots");
+            self.guard(project, issue).with_context(|| {
                 format!(
                     "apply stopped before {} after {confirmed}/{count} confirmed updates",
                     change.identifier
@@ -118,37 +281,40 @@ impl<'a, T: Transport> Linear<'a, T> {
                 "apply stopped at {} after {confirmed}/{count} confirmed updates; this update may have taken effect",
                 change.identifier
             ))?;
+            timestamps.insert(change.id.as_str(), issue.info.updated_at.clone());
         }
 
-        for relation in &mut expected.relations {
+        for relation in snapshots
+            .iter_mut()
+            .flat_map(|snapshot| &mut snapshot.relations)
+        {
             for endpoint in [&mut relation.issue, &mut relation.related_issue] {
-                if let Ok(index) = expected
-                    .issues
-                    .binary_search_by(|issue| issue.info.id.cmp(&endpoint.id))
-                {
-                    endpoint
-                        .updated_at
-                        .clone_from(&expected.issues[index].info.updated_at);
+                if let Some(updated_at) = timestamps.get(endpoint.id.as_str()) {
+                    endpoint.updated_at.clone_from(updated_at);
                 }
             }
         }
-        let verified = self.verify(&expected, locks).with_context(|| format!(
-            "verification failed after {count}/{count} acknowledged updates; changes may have persisted"
-        ))?;
-        Ok(Applied {
-            project_id: project_id.into(),
-            digest: verified.digest,
-            updated_issues: count,
-        })
+        Ok(())
     }
 
-    fn guard(&mut self, expected: &Issue) -> Result<()> {
+    fn guard(&mut self, project: &Project, expected: &Issue) -> Result<()> {
         let query = format!(
-            "query GuardIssue($id: String!) {{ issue(id: $id) {{ {ISSUE_FIELDS} {RANK_FIELDS} }} }}"
+            "query GuardIssue($id: String!) {{ issue(id: $id) {{
+                {ISSUE_FIELDS} {RANK_FIELDS}
+                projectGuard: project {{ id updatedAt archivedAt }}
+            }} }}"
         );
         let actual: GuardData =
             self.request("GuardIssue", &query, json!({"id": expected.info.id}))?;
-        ensure!(actual.issue == *expected, "issue changed before update");
+        ensure!(
+            actual.issue.issue == *expected,
+            "issue changed before update"
+        );
+        actual.issue.project_guard.ensure_active()?;
+        ensure!(
+            actual.issue.project_guard == *project,
+            "project changed before update"
+        );
         Ok(())
     }
 
@@ -191,35 +357,6 @@ impl<'a, T: Transport> Linear<'a, T> {
         desired.info.updated_at.clone_from(&actual.info.updated_at);
         ensure!(actual == desired, "Linear returned unexpected issue fields");
         Ok(actual)
-    }
-
-    fn verify(&mut self, expected: &Snapshot, locks: &[String]) -> Result<Plan> {
-        let observed = self.snapshot(&expected.project.id)?;
-        ensure!(
-            observed.project == expected.project,
-            "project metadata changed"
-        );
-        ensure!(
-            observed.issues.len() == expected.issues.len(),
-            "project membership changed"
-        );
-        for (actual, planned) in observed.issues.iter().zip(&expected.issues) {
-            ensure!(
-                *actual == *planned,
-                "unexpected fields for {}",
-                planned.info.identifier
-            );
-        }
-        ensure!(
-            observed.relations == expected.relations,
-            "dependencies changed"
-        );
-        let plan = observed.plan(locks)?;
-        ensure!(
-            plan.changes.is_empty(),
-            "the resulting order still requires changes"
-        );
-        Ok(plan)
     }
 
     fn request<R: DeserializeOwned>(
@@ -408,6 +545,43 @@ impl<'a, T: Transport> Linear<'a, T> {
     }
 }
 
+fn ensure_digest(current: &str, supplied: &str) -> Result<()> {
+    ensure!(
+        current == supplied,
+        "stale plan: supplied digest does not match the current snapshot, locks, and proposal"
+    );
+    Ok(())
+}
+
+fn verification_error(count: usize) -> String {
+    format!(
+        "verification failed after {count}/{count} acknowledged updates; changes may have persisted"
+    )
+}
+
+fn verify_snapshot(expected: &Snapshot, observed: &Snapshot) -> Result<()> {
+    ensure!(
+        observed.project == expected.project,
+        "project metadata changed"
+    );
+    ensure!(
+        observed.issues.len() == expected.issues.len(),
+        "project membership changed"
+    );
+    for (actual, planned) in observed.issues.iter().zip(&expected.issues) {
+        ensure!(
+            *actual == *planned,
+            "unexpected fields for {}",
+            planned.info.identifier
+        );
+    }
+    ensure!(
+        observed.relations == expected.relations,
+        "dependencies changed"
+    );
+    Ok(())
+}
+
 #[derive(Default)]
 struct Cursor {
     after: Option<String>,
@@ -455,6 +629,12 @@ struct ProjectData {
 }
 
 #[derive(Deserialize)]
+struct WorkspaceData {
+    organization: Id,
+    projects: Connection<WorkspaceProject>,
+}
+
+#[derive(Deserialize)]
 struct ProjectPage {
     #[serde(flatten)]
     info: Project,
@@ -477,7 +657,15 @@ struct RelationData {
 
 #[derive(Deserialize)]
 struct GuardData {
+    issue: GuardedIssue,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GuardedIssue {
+    #[serde(flatten)]
     issue: Issue,
+    project_guard: Project,
 }
 
 #[derive(Deserialize)]
