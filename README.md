@@ -2,6 +2,27 @@
 
 LinePriority puts blockers before the issues they block. It can check one Linear project or follow dependencies across all projects visible to your account. Issues stay in their original projects. The person or agent that creates an issue sets its base priority and records prerequisites in Linear. The Rust CLI needs no model, database or background service.
 
+## Use with Codex, Pi or another agent
+
+Install with stable Rust and Cargo. From a checkout of this repository, run:
+
+```sh
+cargo install --locked --path .
+linepriority install-skill
+linepriority --help
+```
+
+The second command installs the bundled [Agent Skill](skills/linepriority/SKILL.md) at `~/.agents/skills/linepriority/SKILL.md`. Both Codex and Pi look there. It works offline and leaves existing files alone. If your copy differs, compare the two files before replacing yours.
+
+Start a new session with `linepriority` on the agent's `PATH`. Try an offline check first:
+
+- Codex: `$linepriority Check the CLI with --help. Do not contact Linear.`
+- Pi: `/skill:linepriority Check the CLI with --help. Do not contact Linear.`
+
+For a project-only installation, run `linepriority install-skill --dir .agents/skills` from the project root instead of installing at user level. For other agents, pass the directory they use for skills, for example `linepriority install-skill --dir "$HOME/.claude/skills"`. The command adds the `linepriority` subdirectory. Agents with shell access can also use the CLI directly without a skill.
+
+For live use, supply `LINEAR_API_KEY` through the agent's approved secret manager or the CLI process environment. Keep the key out of prompts and files. Allow HTTPS to `api.linear.app`. Installing a skill gives the agent instructions, not access to Linear. For a first live check, ask it to preview one project by UUID and report proposed changes without applying them.
+
 ## Build and test
 
 Use stable Rust with Cargo, rustfmt and Clippy. The checks run offline after Cargo downloads the locked dependencies. Tests do not need a Linear key.

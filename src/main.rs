@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use linepriority::{Http, Linear, TiePreference};
 
 const USAGE: &str = "Usage:
+  linepriority install-skill [--dir SKILLS_DIRECTORY]
   linepriority plan PROJECT_UUID [--lock IDENTIFIER]...
   linepriority apply PROJECT_UUID DIGEST [--lock IDENTIFIER]...
   linepriority workspace [--lock IDENTIFIER]... [--prefer-priority PROJECT_UUID]... [--prefer-manual PROJECT_UUID]... [--sequence IDENTIFIER,IDENTIFIER,...]...
@@ -25,6 +26,9 @@ fn run() -> Result<()> {
             .map_err(|_| anyhow::anyhow!("arguments must be UTF-8"))
     });
     let command = args.next().transpose()?.context(USAGE)?;
+    if command == "install-skill" {
+        return install_skill(&args.collect::<Result<Vec<_>>>()?);
+    }
     if command == "--help" || command == "-h" {
         println!("{USAGE}");
         return Ok(());
@@ -137,6 +141,49 @@ fn run() -> Result<()> {
         }
     }
     writeln!(stdout)?;
+    Ok(())
+}
+
+fn install_skill(args: &[String]) -> Result<()> {
+    use std::path::PathBuf;
+    const SKILL: &[u8] = include_bytes!("../skills/linepriority/SKILL.md");
+    let root = match args {
+        [] => {
+            let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+            let home = PathBuf::from(std::env::var_os(variable).context("missing home directory")?);
+            ensure!(home.is_absolute(), "{variable} must be an absolute path");
+            home.join(".agents/skills")
+        }
+        [flag, path] if flag == "--dir" && !path.is_empty() && !path.starts_with('-') => {
+            PathBuf::from(path)
+        }
+        _ => bail!("{USAGE}"),
+    };
+    let dir = root.join("linepriority");
+    std::fs::create_dir_all(&dir)?;
+    ensure!(
+        dir.symlink_metadata()?.is_dir(),
+        "refusing linked skill directory: {}",
+        dir.display()
+    );
+    let path = dir.join("SKILL.md");
+    match std::fs::File::create_new(&path) {
+        Ok(mut file) => file.write_all(SKILL)?,
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = path.symlink_metadata()?;
+            ensure!(
+                meta.is_file()
+                    && meta.len() == SKILL.len() as u64
+                    && std::fs::read(&path)? == SKILL,
+                "{} already exists. Review it before replacing it.",
+                path.display()
+            );
+            println!("Already installed: {}", path.display());
+            return Ok(());
+        }
+        Err(err) => return Err(err).with_context(|| format!("cannot create {}", path.display())),
+    }
+    println!("Installed {}", path.display());
     Ok(())
 }
 
